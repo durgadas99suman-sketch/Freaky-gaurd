@@ -1,64 +1,215 @@
-
 name: Build FreakyGuard APK
+
+# Requirements, taken from this repo's Gradle files and the AGP 9.1 release notes:
+#   - Android Gradle Plugin 9.1.1 -> needs JDK 17 and Gradle >= 9.3.1
+#   - compileSdk 36.1 (release(36) { minorApiLevel = 1 }) -> platform "android-36.1"
+#   - AGP 9.1.1 default Build Tools -> 36.0.0
+#   - The repo has no gradlew / gradle-wrapper.jar, so Gradle is installed by setup-gradle.
+#   - app/build.gradle.kts signs debug builds with ${rootDir}/debug.keystore (gitignored),
+#     so the keystore is generated here.
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   build:
     runs-on: ubuntu-latest
-
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle
+      - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Configure Android SDK tools
+      # The runner image already ships an Android SDK and exports ANDROID_HOME /
+      # ANDROID_SDK_ROOT. Nothing here assumes a path: the SDK root comes from the
+      # environment and sdkmanager is searched for inside it.
+      - name: Locate Android SDK and sdkmanager
         run: |
-          echo "$ANDROID_HOME/cmdline-tools/16.0/bin" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          set -euo pipefail
 
-      - name: Install SDK packages
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "::error::ANDROID_HOME / ANDROID_SDK_ROOT is not set to an existing directory."
+            env | grep -i android || true
+            exit 1
+          fi
+          echo "Android SDK root: $SDK_ROOT"
+          echo "--- SDK root:"
+          ls -la "$SDK_ROOT"
+          echo "--- cmdline-tools:"
+          ls -la "$SDK_ROOT/cmdline-tools" || true
+
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager was not found under $SDK_ROOT/cmdline-tools or on PATH."
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --version
+
+          {
+            echo "ANDROID_HOME=$SDK_ROOT"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT"
+            echo "SDKMANAGER=$SDKMANAGER"
+          } >> "$GITHUB_ENV"
+
+      - name: Accept licenses and install SDK packages
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/16.0/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" "platforms;android-36.1" "build-tools;36.0.0"
+          set -euo pipefail
+
+          # 'yes' is killed by SIGPIPE when sdkmanager stops reading; with pipefail
+          # that would be reported as a failure, so pipefail is off for this one line.
+          set +o pipefail
+          yes | "$SDKMANAGER" --licenses > licenses.log 2>&1 || { cat licenses.log; exit 1; }
+          set -o pipefail
+          tail -n 3 licenses.log
+
+          FAILED=0
+          for PKG in "platform-tools" "build-tools;36.0.0" "platforms;android-36.1"; do
+            echo "::group::Installing $PKG"
+            if ! "$SDKMANAGER" --install "$PKG"; then
+              echo "::warning::sdkmanager could not install '$PKG'"
+              FAILED=1
+            fi
+            echo "::endgroup::"
+          done
+
+          echo "--- Installed platforms:"
+          ls -1 "$ANDROID_HOME/platforms" || true
+          echo "--- Installed build-tools:"
+          ls -1 "$ANDROID_HOME/build-tools" || true
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "--- Matching packages sdkmanager knows about:"
+            "$SDKMANAGER" --list 2>/dev/null | grep -E 'platforms;android-3[67]|build-tools;36' || true
+            echo "::warning::Continuing. Licenses are accepted, so Gradle can still auto-install what it needs; the build will fail with a clear message if it cannot."
+          fi
 
       - name: Generate debug keystore
         run: |
-          keytool -genkeypair -v \
-            -keystore debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          set -euo pipefail
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          ls -l debug.keystore
 
-      - name: Build APK
-        run: gradle assembleDebug --stacktrace
+      - name: Build debug APK
+        run: |
+          set -euo pipefail
+          gradle assembleDebug --stacktrace --console=plain 2>&1 | tee build.log
+
+      # Fails the job unless a real, intact APK was produced.
+      - name: Verify APK exists and is valid
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          APKS=(app/build/outputs/apk/debug/*.apk)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "::error::Gradle finished but no APK exists in app/build/outputs/apk/debug/"
+            find app/build/outputs -type f 2>/dev/null || true
+            exit 1
+          fi
+          APK="${APKS[0]}"
+          SIZE="$(stat -c %s "$APK")"
+          echo "Found APK: $APK ($SIZE bytes)"
+          if [ "$SIZE" -lt 100000 ]; then
+            echo "::error::APK is only $SIZE bytes, which is too small to be a real build."
+            exit 1
+          fi
+
+          unzip -tq "$APK"
+          LISTING="$(unzip -Z1 "$APK")"
+
+          if ! grep -q '^AndroidManifest\.xml$' <<< "$LISTING"; then
+            echo "::error::APK has no AndroidManifest.xml"
+            exit 1
+          fi
+          if ! grep -qE '^classes[0-9]*\.dex$' <<< "$LISTING"; then
+            echo "::error::APK has no classes.dex"
+            exit 1
+          fi
+
+          # Informational checks that the app's key features were packaged.
+          if grep -q '^res/raw/lightning_strike\.mp3$' <<< "$LISTING"; then
+            echo "OK: lightning_strike.mp3 is packaged in the APK"
+          else
+            echo "::warning::res/raw/lightning_strike.mp3 not found at that path in the APK"
+          fi
+
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$AAPT2" ]; then
+            "$AAPT2" dump xmltree --file AndroidManifest.xml "$APK" > manifest.txt 2>&1 || true
+            if grep -q 'FreakyGuardImeService' manifest.txt; then
+              echo "OK: custom keyboard service (FreakyGuardImeService) is declared in the APK manifest"
+            else
+              echo "::warning::FreakyGuardImeService not found in the APK manifest dump"
+            fi
+          fi
+
+          {
+            echo "### FreakyGuard debug APK"
+            echo ""
+            echo "- File: \`$(basename "$APK")\`"
+            echo "- Size: $SIZE bytes"
+            echo "- SHA-256: \`$(sha256sum "$APK" | cut -d' ' -f1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: FreakyGuard-APK
+          name: FreakyGuard-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log and reports (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: |
+            build.log
+            app/build/reports/
+          if-no-files-found: ignore
+          retention-days: 14
