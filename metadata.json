@@ -1,0 +1,6 @@
+{
+  "name": "FreakyGuard",
+  "description": "The internet's least forgiving bodyguard — an offline meme protection keyboard and lightning intervention app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

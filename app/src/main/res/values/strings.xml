@@ -1,0 +1,15 @@
+<resources>
+    <string name="app_name">FreakyGuard</string>
+    <string name="ime_service_label">FreakyGuard Keyboard</string>
+    <string name="ime_subtype_en_us">English (US) • Guarded</string>
+    <string name="tagline">The internet\'s least forgiving bodyguard.</string>
+    <string name="developer_credit">Developed by Suman</string>
+    <string name="notification_channel_name">FreakyGuard Alerts</string>
+    <string name="notification_channel_description">Instant meme alerts when a flagged keyword is detected locally.</string>
+    <string name="punishment_headline">YOU FREAKY AHH!!!</string>
+    <string name="punishment_subtitle">CAUGHT IN 4K 💀</string>
+    <string name="punishment_apology_prefill">I\'ll behave</string>
+    <string name="punishment_apology_button">I\'LL BEHAVE ✓</string>
+    <string name="punishment_after_apology">Good. We are watching. 💀</string>
+    <string name="punishment_return_button">Return to Previous App</string>
+</resources>
